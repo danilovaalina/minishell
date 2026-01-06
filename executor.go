@@ -3,55 +3,100 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"syscall"
-)
 
-type Redirects struct {
-	Stdin        string // файл для <
-	Stdout       string // файл для >
-	StdoutAppend bool   // если >>, а не >
-}
+	"minishell/parser"
+)
 
 var ErrSignal = errors.New("interrupted by signal")
 
-func RunPipeline(pipeline [][]string) error {
+func RunPipeline(pipeline []parser.ParsedCommand) error {
 	if len(pipeline) == 0 {
 		return nil
 	}
 	if len(pipeline) == 1 {
 		// Одна команда — просто Execute
-		return Execute(pipeline[0])
+		return executeCommand(pipeline[0].Args, pipeline[0].Redirects)
 	}
 
 	// Создаём цепочку процессов
 	cmds := make([]*exec.Cmd, len(pipeline))
+	var filesToClose []io.Closer
 
-	for i, args := range pipeline {
+	for i, pc := range pipeline {
+		args := pc.Args
+		redir := pc.Redirects
+
 		// Ищем команду в PATH
 		path, err := exec.LookPath(args[0])
 		if err != nil {
 			return fmt.Errorf("command not found: %s", args[0])
 		}
-		cmds[i] = exec.Command(path, args[1:]...)
+
+		cmd := exec.Command(path, args[1:]...)
+
+		if i == 0 {
+			// Первая команда: stdin из файла или терминала
+			if redir.Stdin != "" {
+				inFile, err := os.Open(redir.Stdin)
+				if err != nil {
+					for _, f := range filesToClose {
+						f.Close()
+					}
+					return fmt.Errorf("open %s: %w", redir.Stdin, err)
+				}
+				cmd.Stdin = inFile
+				filesToClose = append(filesToClose, inFile)
+			} else {
+				cmd.Stdin = os.Stdin
+			}
+		}
+		// Для i > 0: stdin будет установлен через pipe ниже
+		if i == len(pipeline)-1 {
+			// Последняя команда: stdout в файл или терминал
+			if redir.Stdout != "" {
+				var outFile *os.File
+				var err error
+				if redir.StdoutAppend {
+					outFile, err = os.OpenFile(redir.Stdout, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+				} else {
+					outFile, err = os.OpenFile(redir.Stdout, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+				}
+				if err != nil {
+					for _, f := range filesToClose {
+						f.Close()
+					}
+					return fmt.Errorf("open %s: %w", redir.Stdout, err)
+				}
+				cmd.Stdout = outFile
+				cmd.Stderr = outFile // или оставить os.Stderr — решай
+				filesToClose = append(filesToClose, outFile)
+			} else {
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+			}
+		}
+
+		cmds[i] = cmd
+
 	}
 
 	// Создаём pipe'ы между командами
 	for i := 0; i < len(cmds)-1; i++ {
 		pr, pw, err := os.Pipe()
 		if err != nil {
+			for _, f := range filesToClose {
+				f.Close()
+			}
 			return fmt.Errorf("pipe: %w", err)
 		}
 		cmds[i].Stdout = pw
 		cmds[i+1].Stdin = pr
-		// Закроем концы позже — после запуска всех команд
 	}
-
-	// Устанавливаем Stdin первой и Stdout последней
-	cmds[0].Stdin = os.Stdin
-	cmds[len(cmds)-1].Stdout = os.Stdout
-	cmds[len(cmds)-1].Stderr = os.Stderr
 
 	// Запускаем все команды
 	for _, cmd := range cmds {
@@ -59,11 +104,11 @@ func RunPipeline(pipeline [][]string) error {
 			// Если не удалось запустить — убиваем уже запущенные
 			for _, c := range cmds {
 				if c.Process != nil {
-					err = c.Process.Kill()
-					if err != nil {
-						return err
-					}
+					c.Process.Kill()
 				}
+			}
+			for _, f := range filesToClose {
+				f.Close()
 			}
 			return fmt.Errorf("start: %w", err)
 		}
@@ -89,17 +134,25 @@ func RunPipeline(pipeline [][]string) error {
 			if errors.As(err, &exitErr) {
 				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
 					if status.Signaled() {
+						for _, f := range filesToClose {
+							f.Close()
+						}
 						return ErrSignal
 					}
 				}
 			}
 		}
 	}
+
+	for _, f := range filesToClose {
+		f.Close()
+	}
+
 	return nil
 }
 
 func Execute(tokens []string) error {
-	args, redir, err := parseCommand(tokens)
+	args, redir, err := parser.ParseCommand(tokens)
 	if err != nil {
 		return err
 	}
@@ -107,7 +160,7 @@ func Execute(tokens []string) error {
 }
 
 // executeCommand запускает внешнюю команду
-func executeCommand(args []string, redir Redirects) error {
+func executeCommand(args []string, redir parser.Redirects) error {
 	if len(args) == 0 {
 		return nil
 	}
@@ -166,45 +219,17 @@ func executeCommand(args []string, redir Redirects) error {
 	return nil
 }
 
-// parseCommand parses a command line like: echo hello > out.txt
-// Returns: args, redirects, error
-func parseCommand(tokens []string) ([]string, Redirects, error) {
-	var args []string
-	var redir Redirects
+// ExpandVariables заменяет $VAR на значения из окружения
+// Поддерживает только $LETTERS_AND_DIGITS_AND_UNDERSCORE
+func ExpandVariables(s string) string {
+	// Регулярное выражение: $, за которым идёт хотя бы один допустимый символ
+	re := regexp.MustCompile(`\$([a-zA-Z_][a-zA-Z0-9_]*)`)
 
-	i := 0
-	for i < len(tokens) {
-		token := tokens[i]
-		if token == ">" {
-			if i+1 >= len(tokens) {
-				return nil, redir, fmt.Errorf("syntax error: missing filename after >")
-			}
-			redir.Stdout = tokens[i+1]
-			redir.StdoutAppend = false
-			i += 2
-		} else if token == ">>" {
-			if i+1 >= len(tokens) {
-				return nil, redir, fmt.Errorf("syntax error: missing filename after >>")
-			}
-			redir.Stdout = tokens[i+1]
-			redir.StdoutAppend = true
-			i += 2
-		} else if token == "<" {
-			if i+1 >= len(tokens) {
-				return nil, redir, fmt.Errorf("syntax error: missing filename after <")
-			}
-			redir.Stdin = tokens[i+1]
-			i += 2
-		} else {
-			args = append(args, token)
-			i++
+	return re.ReplaceAllStringFunc(s, func(match string) string {
+		varName := match[1:] // убираем $
+		if value, ok := os.LookupEnv(varName); ok {
+			return value
 		}
-	}
-
-	// Проверка: команда должна быть непустой
-	if len(args) == 0 {
-		return nil, redir, fmt.Errorf("empty command")
-	}
-
-	return args, redir, nil
+		return "" // переменная не задана → пустая строка
+	})
 }

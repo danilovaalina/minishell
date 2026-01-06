@@ -40,11 +40,17 @@ func Run() error {
 
 		line := scanner.Text()
 		if strings.Contains(line, "|") {
-			pipeline := parser.ParsePipeline(line)
+			pipeline, err := parser.ParsePipeline(line)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "minishell: parse error: %v\n", err)
+				continue
+			}
+
 			if len(pipeline) == 0 {
 				continue
 			}
-			if err := executor.RunPipeline(pipeline); err != nil {
+
+			if err = executor.RunPipeline(pipeline); err != nil {
 				if errors.Is(err, executor.ErrSignal) {
 					fmt.Println()
 				} else {
